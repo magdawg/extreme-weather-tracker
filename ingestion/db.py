@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import time
 from collections.abc import Iterable
 
 import psycopg2
@@ -32,17 +34,31 @@ ON CONFLICT (source, source_event_id, hazard_type) DO UPDATE SET
 """
 
 
+# Neon scales to zero; the first connect after a suspend can fail with "The
+# endpoint is taking longer than expected to become active" while it wakes.
+# A short retry turns that into a few seconds' delay instead of a lost source.
+_CONNECT_RETRY_SLEEPS_S = (5, 15)
+
+
 def connect(database_url: str):
     # Keepalives stop Neon (serverless) from silently dropping the socket while
     # a connection is briefly idle between batches. Connections should still be
     # short-lived — never held open across a long fetch (see run.py).
-    return psycopg2.connect(
-        database_url,
-        keepalives=1,
-        keepalives_idle=30,
-        keepalives_interval=10,
-        keepalives_count=5,
-    )
+    for wait in (*_CONNECT_RETRY_SLEEPS_S, None):
+        try:
+            return psycopg2.connect(
+                database_url,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+            )
+        except psycopg2.OperationalError as exc:
+            if wait is None:
+                raise
+            print(f"[db] connect failed ({str(exc).strip()[:120]}), retrying in {wait}s", file=sys.stderr)
+            time.sleep(wait)
+    raise AssertionError("unreachable")
 
 
 def vacuum_analyze(conn, table: str = "events") -> None:

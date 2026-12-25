@@ -187,9 +187,13 @@ def _query_reef(lat: float, lon: float, fromdate, todate) -> list[tuple[datetime
     """ERDDAP griddap CSV: one row per day in the lookback window for this cell."""
     # ERDDAP indexes use square brackets and slicing with (value) for lookup
     # by coordinate. CRW_BAA dimensions: [time][latitude][longitude].
+    # CRW lags real time by ~1 day, and ERDDAP rejects (404) any request whose
+    # end is past the newest field — so a window ending "today" never matched
+    # and the routine fetch returned nothing. For windows reaching the present,
+    # end at ERDDAP's `last` keyword (newest available day) instead.
     selector = (
         f"CRW_BAA[({fromdate.isoformat()}T12:00:00Z)"
-        f":1:({todate.isoformat()}T12:00:00Z)]"
+        f":1:{_erddap_end(todate)}]"
         f"[({lat})][({lon})]"
     )
     # 60 s caught two reefs mid-backfill — CRW's redirect dance to PacIOOS
@@ -227,6 +231,18 @@ def _query_reef(lat: float, lon: float, fromdate, todate) -> list[tuple[datetime
             baa = None
         out.append((ts, baa))
     return out
+
+
+def _erddap_end(todate: date) -> str:
+    """ERDDAP time-slice end: `(last)` when the window reaches the last few
+    days (data may not exist yet), an explicit timestamp for past windows."""
+    if todate >= datetime.now(timezone.utc).date() - timedelta(days=_END_LAG_DAYS):
+        return "(last)"
+    return f"({todate.isoformat()}T12:00:00Z)"
+
+
+# Windows ending within this many days of today are clamped to ERDDAP `last`.
+_END_LAG_DAYS = 3
 
 
 def _baa_label(level: int) -> str:

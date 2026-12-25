@@ -38,6 +38,17 @@ def fetch(map_key: str, source: str, lookback_days: int, grid_deg: float, min_de
     resp = requests.get(url, timeout=120, headers={"User-Agent": "extreme-weather-tracker/0.1"})
     resp.raise_for_status()
 
+    # A retired/broken satellite feed still answers 200 with just the header
+    # row (or a plain-text error) — that's how VIIRS_SNPP_NRT silently zeroed
+    # this source for weeks. The planet always has active fires, so an empty
+    # feed is a failure, not a quiet day.
+    if len(resp.text.strip().splitlines()) < 2:
+        raise RuntimeError(
+            f"FIRMS {source} returned no detections for the last {days} day(s) "
+            f"(body: {resp.text.strip()[:120]!r}); the feed may be retired — "
+            "check the data_availability endpoint and FIRMS_SOURCE"
+        )
+
     cells = _bin_detections(resp.text, grid_deg)
     country_of = _geocode_cells(cells, grid_deg)
 
