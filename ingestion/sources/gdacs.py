@@ -33,6 +33,7 @@ from __future__ import annotations
 import sys
 import time
 from collections.abc import Iterator
+from itertools import chain
 from datetime import date, datetime, timedelta, timezone
 
 import requests
@@ -77,11 +78,51 @@ _RETRY_SLEEPS_S = (5, 20)
 _RETRY_STATUSES = {400, 429, 500, 502, 503, 504}
 
 
-def _get(url: str, params: dict) -> requests.Response:
+# Routine-run limits. Retries make each request worth up to ~4 min when GDACS
+# is down, and per-slice isolation means every slice would pay that in turn —
+# enough to blow the workflow's 20-min timeout and starve every later source.
+# So a routine fetch stops after a wall-clock budget (a healthy run takes
+# ~10 s) or after a few consecutive failed requests, keeping what it has.
+FETCH_BUDGET_S = 180
+MAX_CONSECUTIVE_FAILURES = 2
+
+
+class _GiveUp(Exception):
+    """A routine fetch is stopping early (budget spent / GDACS looks down)."""
+
+
+class _Guard:
+    """Failure policy for routine runs: skip a failed slice, but give up once
+    the budget is spent or failures pile up. Backfill passes no guard, so any
+    failure raises and the run visibly fails (it can then be re-run) instead
+    of silently upserting a year with months missing."""
+
+    def __init__(self) -> None:
+        self.deadline = time.monotonic() + FETCH_BUDGET_S
+        self.streak = 0
+
+    def check_budget(self) -> None:
+        if time.monotonic() > self.deadline:
+            raise _GiveUp(f"{FETCH_BUDGET_S}s budget spent")
+
+    def succeeded(self) -> None:
+        self.streak = 0
+
+    def failed(self, what: str, exc: Exception) -> None:
+        self.streak += 1
+        print(f"[gdacs] {what} failed, skipping: {exc}", file=sys.stderr)
+        if self.streak >= MAX_CONSECUTIVE_FAILURES:
+            raise _GiveUp(f"{self.streak} requests failed in a row, GDACS looks down")
+
+
+def _get(url: str, params: dict, guard: _Guard | None = None) -> requests.Response:
     """GET with a couple of retries on timeouts, connection errors and
     transient statuses. Returns the final response (caller checks status);
-    raises the last network error if every attempt failed to connect."""
+    raises the last network error if every attempt failed to connect.
+    With a guard, raises _GiveUp before any attempt past the budget."""
     for wait in (*_RETRY_SLEEPS_S, None):
+        if guard:
+            guard.check_budget()
         try:
             resp = requests.get(url, params=params, timeout=_TIMEOUT_S, headers=_HEADERS)
             if resp.status_code not in _RETRY_STATUSES or wait is None:
@@ -183,8 +224,21 @@ def fetch(lookback_days: int = 7, backfill: bool = False) -> list[Event]:
     today = datetime.now(timezone.utc).date()
     fromdate = BACKFILL_FROMDATE if backfill else today - timedelta(days=lookback_days)
 
+    # Routine runs tolerate a failed slice (the next 12h run's overlapping
+    # 7-day window re-fetches it) but are capped in time; see _Guard.
+    guard = None if backfill else _Guard()
+    feats: list[dict] = []
+    try:
+        for feat in chain(_fetch_search(fromdate, today, guard), _fetch_map(guard)):
+            feats.append(feat)
+    except _GiveUp as exc:
+        print(
+            f"[gdacs] stopping early, keeping {len(feats)} features fetched so far: {exc}",
+            file=sys.stderr,
+        )
+
     by_id: dict[str, Event] = {}
-    for feat in _fetch_search(fromdate, today) + _fetch_map():
+    for feat in feats:
         ev = _to_event(feat)
         if ev:
             by_id.setdefault(ev.source_event_id, ev)
@@ -229,29 +283,33 @@ def _month_windows(start: date, end: date) -> list[tuple[date, date]]:
     return windows
 
 
-def _fetch_search(fromdate: date, todate: date) -> list[dict]:
+def _fetch_search(
+    fromdate: date, todate: date, guard: _Guard | None = None
+) -> Iterator[dict]:
     """Chunked SEARCH: one paginated query per (hazard type, month window).
 
-    Backfill drives this one year at a time via fetch_backfill(); routine runs
-    pass a single recent window.
+    Backfill drives this one year at a time via fetch_backfill() with no guard,
+    so a failed slice raises. Routine runs pass a guard: a failed slice is
+    skipped, subject to the guard's budget / consecutive-failure limits.
+    Yields as it goes, so features fetched before a _GiveUp are kept.
     """
-    features: list[dict] = []
     for win_start, win_end in _month_windows(fromdate, todate):
         for etype in TYPE_MAP:  # only the hazards we keep — skips EQ/VO volume
             try:
-                features.extend(_fetch_search_window(etype, win_start, win_end))
+                page = _fetch_search_window(etype, win_start, win_end, guard)
             except requests.RequestException as exc:
-                # Lose one (type, window) slice, not the whole source. MAP and
-                # the next 12h run's overlapping window cover the gap.
-                print(
-                    f"[gdacs] SEARCH {etype} {win_start}..{win_end} failed, "
-                    f"skipping slice: {exc}",
-                    file=sys.stderr,
-                )
-    return features
+                if guard is None:
+                    raise
+                guard.failed(f"SEARCH {etype} {win_start}..{win_end}", exc)
+                continue
+            if guard:
+                guard.succeeded()
+            yield from page
 
 
-def _fetch_search_window(etype: str, fromdate: date, todate: date) -> list[dict]:
+def _fetch_search_window(
+    etype: str, fromdate: date, todate: date, guard: _Guard | None = None
+) -> list[dict]:
     """Page through one (type, window) slice of SEARCH until exhausted."""
     features: list[dict] = []
     for page in range(1, MAX_PAGES_PER_WINDOW + 1):
@@ -265,6 +323,7 @@ def _fetch_search_window(etype: str, fromdate: date, todate: date) -> list[dict]
                 "fromdate": fromdate.isoformat(),
                 "todate": todate.isoformat(),
             },
+            guard,
         )
         resp.raise_for_status()
         # GDACS returns 204 No Content (empty body) once results run out.
@@ -282,27 +341,29 @@ def _fetch_search_window(etype: str, fromdate: date, todate: date) -> list[dict]
     return features
 
 
-def _fetch_map() -> list[dict]:
+def _fetch_map(guard: _Guard | None = None) -> Iterator[dict]:
     """MAP returns all currently-active events. GDACS now requires exactly one
     `eventtype` per call (a bare or multi-value request 400s), so we fetch
-    once per hazard type and merge. A type with no active events 404s."""
-    features: list[dict] = []
+    once per hazard type and merge. A type with no active events 404s.
+    Same failure policy as _fetch_search."""
     for etype in TYPE_MAP:
         try:
-            resp = _get(MAP_URL, {"eventtype": etype})
-            if resp.status_code == 404:
-                continue
-            resp.raise_for_status()
+            resp = _get(MAP_URL, {"eventtype": etype}, guard)
+            if resp.status_code != 404:
+                resp.raise_for_status()
         except requests.RequestException as exc:
-            print(f"[gdacs] MAP {etype} failed, skipping type: {exc}", file=sys.stderr)
+            if guard is None:
+                raise
+            guard.failed(f"MAP {etype}", exc)
             continue
-        if resp.status_code == 204 or not resp.text.strip():
+        if guard:
+            guard.succeeded()
+        if resp.status_code in (204, 404) or not resp.text.strip():
             continue
         try:
-            features.extend(resp.json().get("features", []))
+            yield from resp.json().get("features", [])
         except ValueError:
             continue
-    return features
 
 
 def _to_event(feat: dict) -> Event | None:
