@@ -30,6 +30,8 @@ Docs / Swagger: https://www.gdacs.org/gdacsapi/swagger/index.html
 """
 from __future__ import annotations
 
+import sys
+import time
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
 
@@ -65,6 +67,33 @@ MAX_PAGES_PER_WINDOW = 50
 _PAGE_SIZE = 100
 
 _HEADERS = {"User-Agent": "extreme-weather-tracker/0.1"}
+
+# From GitHub runners GDACS intermittently stalls (connect/read timeouts) or
+# answers a valid query with a one-off 400/5xx that succeeds on re-request.
+# Before retries + per-slice isolation, any single bad request out of the ~12
+# per run dropped *every* GDACS event for that run (~1 in 3 runs).
+_TIMEOUT_S = (15, 60)
+_RETRY_SLEEPS_S = (5, 20)
+_RETRY_STATUSES = {400, 429, 500, 502, 503, 504}
+
+
+def _get(url: str, params: dict) -> requests.Response:
+    """GET with a couple of retries on timeouts, connection errors and
+    transient statuses. Returns the final response (caller checks status);
+    raises the last network error if every attempt failed to connect."""
+    for wait in (*_RETRY_SLEEPS_S, None):
+        try:
+            resp = requests.get(url, params=params, timeout=_TIMEOUT_S, headers=_HEADERS)
+            if resp.status_code not in _RETRY_STATUSES or wait is None:
+                return resp
+            reason = f"HTTP {resp.status_code}"
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if wait is None:
+                raise
+            reason = type(exc).__name__
+        print(f"[gdacs] {reason} for {params}, retrying in {wait}s", file=sys.stderr)
+        time.sleep(wait)
+    raise AssertionError("unreachable")
 
 # GDACS event type code -> our hazard taxonomy. (EQ/VO intentionally excluded.)
 TYPE_MAP = {
@@ -209,7 +238,16 @@ def _fetch_search(fromdate: date, todate: date) -> list[dict]:
     features: list[dict] = []
     for win_start, win_end in _month_windows(fromdate, todate):
         for etype in TYPE_MAP:  # only the hazards we keep — skips EQ/VO volume
-            features.extend(_fetch_search_window(etype, win_start, win_end))
+            try:
+                features.extend(_fetch_search_window(etype, win_start, win_end))
+            except requests.RequestException as exc:
+                # Lose one (type, window) slice, not the whole source. MAP and
+                # the next 12h run's overlapping window cover the gap.
+                print(
+                    f"[gdacs] SEARCH {etype} {win_start}..{win_end} failed, "
+                    f"skipping slice: {exc}",
+                    file=sys.stderr,
+                )
     return features
 
 
@@ -217,9 +255,9 @@ def _fetch_search_window(etype: str, fromdate: date, todate: date) -> list[dict]
     """Page through one (type, window) slice of SEARCH until exhausted."""
     features: list[dict] = []
     for page in range(1, MAX_PAGES_PER_WINDOW + 1):
-        resp = requests.get(
+        resp = _get(
             SEARCH_URL,
-            params={
+            {
                 "pagesize": _PAGE_SIZE,
                 "pagenumber": page,
                 "alertlevel": "Green;Orange;Red",
@@ -227,8 +265,6 @@ def _fetch_search_window(etype: str, fromdate: date, todate: date) -> list[dict]
                 "fromdate": fromdate.isoformat(),
                 "todate": todate.isoformat(),
             },
-            timeout=60,
-            headers=_HEADERS,
         )
         resp.raise_for_status()
         # GDACS returns 204 No Content (empty body) once results run out.
@@ -252,10 +288,14 @@ def _fetch_map() -> list[dict]:
     once per hazard type and merge. A type with no active events 404s."""
     features: list[dict] = []
     for etype in TYPE_MAP:
-        resp = requests.get(MAP_URL, params={"eventtype": etype}, timeout=60, headers=_HEADERS)
-        if resp.status_code == 404:
+        try:
+            resp = _get(MAP_URL, {"eventtype": etype})
+            if resp.status_code == 404:
+                continue
+            resp.raise_for_status()
+        except requests.RequestException as exc:
+            print(f"[gdacs] MAP {etype} failed, skipping type: {exc}", file=sys.stderr)
             continue
-        resp.raise_for_status()
         if resp.status_code == 204 or not resp.text.strip():
             continue
         try:

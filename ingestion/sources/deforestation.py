@@ -12,8 +12,9 @@ the lookup table is small). Intensity scales with alert area.
 
 API: https://data-api.globalforestwatch.org/dataset/
 Dataset: gadm__integrated_alerts__iso_daily_alerts (latest version)
-Auth: a (free) `GFW_API_KEY` is honoured if set, otherwise we call anonymously
-(public datasets allow that with stricter rate limits).
+Auth: a (free) `GFW_API_KEY` is REQUIRED — the Data API now 403s anonymous
+queries ("Request is missing valid API key"). Without one the source skips.
+Create a key: https://data-api.globalforestwatch.org/#tag/Authentication
 """
 from __future__ import annotations
 
@@ -87,6 +88,16 @@ COUNTRY_CENTROIDS: dict[str, tuple[str, float, float]] = {
 
 
 def fetch(lookback_days: int = 7) -> list[Event]:
+    api_key = os.environ.get("GFW_API_KEY")
+    if not api_key:
+        print(
+            "[deforestation] GFW_API_KEY not set — skipping (the GFW Data API "
+            "rejects anonymous queries; free key at "
+            "https://data-api.globalforestwatch.org/#tag/Authentication).",
+            file=sys.stderr,
+        )
+        return []
+
     today = datetime.now(timezone.utc).date()
     fromdate = today - timedelta(days=max(1, lookback_days))
 
@@ -101,10 +112,7 @@ def fetch(lookback_days: int = 7) -> list[Event]:
         "ORDER BY alert__date DESC"
     )
 
-    headers = dict(_HEADERS)
-    api_key = os.environ.get("GFW_API_KEY")
-    if api_key:
-        headers["x-api-key"] = api_key
+    headers = {**_HEADERS, "x-api-key": api_key}
 
     try:
         resp = requests.get(

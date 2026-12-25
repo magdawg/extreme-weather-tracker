@@ -40,7 +40,10 @@ FIRMS_GRID_DEG = float(os.environ.get("FIRMS_GRID_DEG", "1.0"))
 # one-off blips. Active fire countries see thousands per day, so this mostly
 # filters the long tail.
 FIRMS_MIN_DETECTIONS = int(os.environ.get("FIRMS_MIN_DETECTIONS", "200"))
-FIRMS_SOURCE = os.environ.get("FIRMS_SOURCE", "VIIRS_SNPP_NRT")
+# Suomi-NPP's NRT feed (VIIRS_SNPP_NRT) stopped on 2026-11-02 and now returns
+# header-only CSVs, so default to NOAA-20. Check what's live with
+# https://firms.modaps.eosdis.nasa.gov/api/data_availability/csv/<KEY>/all
+FIRMS_SOURCE = os.environ.get("FIRMS_SOURCE", "VIIRS_NOAA20_NRT")
 # Drop low-intensity fire clusters — FIRMS is mostly small, transient hotspots
 # that read as "minor" and bury the map in noise. 1/3 matches the frontend's
 # minor|moderate band boundary, so only moderate+ fires are stored/shown.

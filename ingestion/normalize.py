@@ -6,6 +6,7 @@ the DB, API and map never special-case a provider.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -48,7 +49,10 @@ class Event:
 
 
 def clamp01(x: float) -> float:
-    return max(0.0, min(1.0, float(x)))
+    x = float(x)
+    if math.isnan(x):
+        return 0.0  # min/max propagate NaN oddly (min(1.0, nan) == 1.0)
+    return max(0.0, min(1.0, x))
 
 
 # GDACS alert colours -> unified intensity. Values are the MIDPOINT of each

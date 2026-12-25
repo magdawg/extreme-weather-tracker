@@ -33,6 +33,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
+          # Optional: each source skips with a log line when its key is unset.
+          GFW_API_KEY: ${{ secrets.GFW_API_KEY }}
         run: python run.py
 
       # GitHub disables scheduled workflows after 60 days without a commit.
