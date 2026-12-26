@@ -3,11 +3,19 @@
 import { InfoIcon } from "@/components/icons";
 import { FOCUS } from "@/lib/ui";
 import { HAZARDS } from "@/lib/hazards";
+import { SOURCES, isKnownSource } from "@/lib/sources";
 import type { EnsoSignalResult, HazardSignal } from "@/lib/enso";
 
 // The diverging bars are scaled so a ±100% shift fills half the track; bigger
 // shifts saturate the bar but the exact figure still shows as text.
 const BAR_MAX = 1;
+
+function sourceList(ids: string[]): string {
+  const names = ids.map((s) => (isKnownSource(s) ? SOURCES[s].label : s));
+  return names.length > 1
+    ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+    : names[0];
+}
 
 function pct(rel: number): string {
   if (Number.isNaN(rel)) return "—";
@@ -97,6 +105,15 @@ export default function EnsoSignal({
         <p className="text-[10px] leading-snug text-white/35">
           Correlational, not a forecast · {data.elNinoEvents.toLocaleString()}{" "}
           events across {data.elNinoMonths} El Niño months since 2021
+          {data.excludedSources.length > 0 && (
+            <>
+              {" "}
+              · Leaves out {sourceList(data.excludedSources)} (
+              {data.excludedEvents.toLocaleString()} events) until{" "}
+              {data.excludedSources.length > 1 ? "their" : "its"} history
+              covers the full record
+            </>
+          )}
         </p>
         {onShowInfo && (
           <button
