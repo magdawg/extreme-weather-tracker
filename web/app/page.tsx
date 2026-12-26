@@ -350,9 +350,18 @@ export default function Page() {
   // The El Niño signal compares the hazard mix during El Niño months against
   // the full loaded record, so it intentionally uses every loaded event —
   // independent of the time slider, window, and hazard/source filters.
+  // It waits for every history chunk: older chunks load in parallel and can
+  // arrive out of order, and its source-coverage gate measures each source
+  // against the record's full span — on a partial record it would mistake a
+  // not-yet-loaded chunk for a gap in every source (or a short-history source
+  // for full coverage). If a chunk fails the signal stays hidden rather than
+  // reporting a skewed mix.
   const ensoSignal = useMemo(
-    () => (enso?.series.length ? ensoHazardSignal(features, enso.series) : null),
-    [features, enso],
+    () =>
+      enso?.series.length && !historyLoading
+        ? ensoHazardSignal(features, enso.series)
+        : null,
+    [features, enso, historyLoading],
   );
 
   const toggle = (h: HazardType) =>

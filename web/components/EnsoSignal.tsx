@@ -17,6 +17,22 @@ function sourceList(ids: string[]): string {
     : names[0];
 }
 
+// Names the sources the coverage gate left out (see ensoHazardSignal), shown in
+// both the ready and not-ready states so a gated-out source is never silent.
+function ExclusionNote({ data }: { data: EnsoSignalResult }) {
+  if (data.excludedSources.length === 0) return null;
+  const many = data.excludedSources.length > 1;
+  return (
+    <>
+      {" "}
+      · Leaves out {sourceList(data.excludedSources)} (
+      {data.excludedEvents.toLocaleString()} events): {many ? "their" : "its"}{" "}
+      history doesn&apos;t span the whole record, so {many ? "they" : "it"}{" "}
+      would skew the mix
+    </>
+  );
+}
+
 function pct(rel: number): string {
   if (Number.isNaN(rel)) return "—";
   const v = Math.round(Math.abs(rel) * 100);
@@ -80,6 +96,7 @@ export default function EnsoSignal({
       <p className="text-xs leading-relaxed text-white/45">
         Not enough overlap between events and El Niño periods yet to read a
         signal — it appears once the record covers more of the warm phase.
+        <ExclusionNote data={data} />
       </p>
     );
   }
@@ -105,15 +122,7 @@ export default function EnsoSignal({
         <p className="text-[10px] leading-snug text-white/35">
           Correlational, not a forecast · {data.elNinoEvents.toLocaleString()}{" "}
           events across {data.elNinoMonths} El Niño months since 2021
-          {data.excludedSources.length > 0 && (
-            <>
-              {" "}
-              · Leaves out {sourceList(data.excludedSources)} (
-              {data.excludedEvents.toLocaleString()} events) until{" "}
-              {data.excludedSources.length > 1 ? "their" : "its"} history
-              covers the full record
-            </>
-          )}
+          <ExclusionNote data={data} />
         </p>
         {onShowInfo && (
           <button

@@ -62,7 +62,7 @@ export function phaseOf(anom: number): EnsoPhase {
 // 90% allows at most ~2 empty quarters in a 6-year record, so a source missing
 // a whole year of history is still left out. This is
 // decided from the data alone — no source is named here — so a source joins
-// the signal on its own once its history fills in.
+// the signal on its own if its history is backfilled.
 
 export interface HazardSignal {
   hazard: HazardType;
