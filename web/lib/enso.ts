@@ -50,6 +50,19 @@ export function phaseOf(anom: number): EnsoPhase {
 // This is correlational, computed from the events already loaded in the
 // browser — not a forecast, and only meaningful once enough events overlap the
 // El Niño periods in the record (the readiness gate below).
+//
+// Coverage gate: shares only cancel out volume drift if every source in the
+// mix reports across the *whole* record. A source that covers only part of it
+// (newly added, or with a gap in its backfill) lands its events in whichever
+// ENSO phases that slice happens to fall in — and because shares are
+// zero-sum, inflating one hazard pushes every other hazard negative. So a
+// source only counts if it has events in at least MIN_SOURCE_COVERAGE of the
+// quarters the record spans. Quarters rather than months so seasonal sources
+// (heat has no events in some winter months) aren't mistaken for gaps;
+// 90% allows at most ~2 empty quarters in a 6-year record, so a source missing
+// a whole year of history is still left out. This is
+// decided from the data alone — no source is named here — so a source joins
+// the signal on its own if its history is backfilled.
 
 export interface HazardSignal {
   hazard: HazardType;
@@ -67,6 +80,10 @@ export interface EnsoSignalResult {
   otherEvents: number; // dated events in non-El-Niño months (the comparison base)
   elNinoMonths: number; // distinct calendar months in El Niño phase that have events
   totalMonths: number;
+  // Sources left out by the coverage gate, and how many dated events that
+  // removed from the comparison.
+  excludedSources: string[];
+  excludedEvents: number;
 }
 
 // Enough overlap to read anything into the comparison. Below these, the mix is
@@ -75,9 +92,23 @@ const MIN_EL_NINO_EVENTS = 25;
 const MIN_OTHER_EVENTS = 25;
 const MIN_EL_NINO_MONTHS = 3;
 
+// Share of the record's quarters a source must have events in to count.
+export const MIN_SOURCE_COVERAGE = 0.9;
+
 type SignalEvent = {
-  properties: { hazard_type: HazardType; started_at: string | null };
+  properties: {
+    hazard_type: HazardType;
+    source: string;
+    started_at: string | null;
+  };
 };
+
+// "YYYY-MM" → a running quarter number, so a span of quarters is a subtraction.
+function quarterIndex(month: string): number {
+  const y = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7));
+  return y * 4 + Math.floor((m - 1) / 3);
+}
 
 export function ensoHazardSignal(
   features: SignalEvent[],
@@ -87,6 +118,42 @@ export function ensoHazardSignal(
   // one centre-season reading, so a monthly lookup is unambiguous.
   const phaseByMonth = new Map<string, EnsoPhase>();
   for (const p of series) phaseByMonth.set(p.date.slice(0, 7), phaseOf(p.anom));
+
+  // Only events the signal can use: a shown hazard, dated, inside the ONI record.
+  const shown = new Set<HazardType>(HAZARD_ORDER);
+  const usable: { month: string; phase: EnsoPhase; hazard: HazardType; source: string }[] = [];
+  for (const f of features) {
+    const s = f.properties.started_at;
+    if (!s) continue;
+    const h = f.properties.hazard_type;
+    if (!shown.has(h)) continue;
+    const month = s.slice(0, 7);
+    const phase = phaseByMonth.get(month);
+    if (!phase) continue; // outside the published ONI record — skip from both sides
+    usable.push({ month, phase, hazard: h, source: f.properties.source });
+  }
+
+  // Coverage gate (see the header comment): the record spans from its first to
+  // its last quarter; each source must have events in enough of those quarters.
+  let firstQ = Infinity;
+  let lastQ = -Infinity;
+  const quartersBySource = new Map<string, Set<number>>();
+  for (const e of usable) {
+    const q = quarterIndex(e.month);
+    if (q < firstQ) firstQ = q;
+    if (q > lastQ) lastQ = q;
+    let qs = quartersBySource.get(e.source);
+    if (!qs) quartersBySource.set(e.source, (qs = new Set()));
+    qs.add(q);
+  }
+  const spanQuarters = usable.length ? lastQ - firstQ + 1 : 0;
+  const covered = new Set<string>();
+  const excludedSources: string[] = [];
+  for (const [source, qs] of quartersBySource) {
+    if (qs.size / spanQuarters >= MIN_SOURCE_COVERAGE) covered.add(source);
+    else excludedSources.push(source);
+  }
+  excludedSources.sort();
 
   const base = Object.fromEntries(HAZARD_ORDER.map((h) => [h, 0])) as Record<
     HazardType,
@@ -99,13 +166,13 @@ export function ensoHazardSignal(
   const baseMonths = new Set<string>();
   const elNinoMonths = new Set<string>();
 
-  for (const f of features) {
-    const s = f.properties.started_at;
-    if (!s) continue;
-    const month = s.slice(0, 7);
-    const phase = phaseByMonth.get(month);
-    if (!phase) continue; // outside the published ONI record — skip from both sides
-    const h = f.properties.hazard_type;
+  let excludedEvents = 0;
+
+  for (const { month, phase, hazard: h, source } of usable) {
+    if (!covered.has(source)) {
+      excludedEvents++;
+      continue;
+    }
     base[h]++;
     baseMonths.add(month);
     if (phase === "el-nino") {
@@ -140,5 +207,7 @@ export function ensoHazardSignal(
     otherEvents: totalBase - totalElNino,
     elNinoMonths: elNinoMonths.size,
     totalMonths: baseMonths.size,
+    excludedSources,
+    excludedEvents,
   };
 }

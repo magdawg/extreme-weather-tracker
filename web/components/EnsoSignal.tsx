@@ -3,11 +3,35 @@
 import { InfoIcon } from "@/components/icons";
 import { FOCUS } from "@/lib/ui";
 import { HAZARDS } from "@/lib/hazards";
+import { SOURCES, isKnownSource } from "@/lib/sources";
 import type { EnsoSignalResult, HazardSignal } from "@/lib/enso";
 
 // The diverging bars are scaled so a ±100% shift fills half the track; bigger
 // shifts saturate the bar but the exact figure still shows as text.
 const BAR_MAX = 1;
+
+function sourceList(ids: string[]): string {
+  const names = ids.map((s) => (isKnownSource(s) ? SOURCES[s].label : s));
+  return names.length > 1
+    ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+    : names[0];
+}
+
+// Names the sources the coverage gate left out (see ensoHazardSignal), shown in
+// both the ready and not-ready states so a gated-out source is never silent.
+function ExclusionNote({ data }: { data: EnsoSignalResult }) {
+  if (data.excludedSources.length === 0) return null;
+  const many = data.excludedSources.length > 1;
+  return (
+    <>
+      {" "}
+      · Leaves out {sourceList(data.excludedSources)} (
+      {data.excludedEvents.toLocaleString()} events): {many ? "their" : "its"}{" "}
+      history doesn&apos;t span the whole record, so {many ? "they" : "it"}{" "}
+      would skew the mix
+    </>
+  );
+}
 
 function pct(rel: number): string {
   if (Number.isNaN(rel)) return "—";
@@ -72,6 +96,7 @@ export default function EnsoSignal({
       <p className="text-xs leading-relaxed text-white/45">
         Not enough overlap between events and El Niño periods yet to read a
         signal — it appears once the record covers more of the warm phase.
+        <ExclusionNote data={data} />
       </p>
     );
   }
@@ -97,6 +122,7 @@ export default function EnsoSignal({
         <p className="text-[10px] leading-snug text-white/35">
           Correlational, not a forecast · {data.elNinoEvents.toLocaleString()}{" "}
           events across {data.elNinoMonths} El Niño months since 2021
+          <ExclusionNote data={data} />
         </p>
         {onShowInfo && (
           <button

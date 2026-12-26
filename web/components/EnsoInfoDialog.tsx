@@ -239,6 +239,14 @@ export default function EnsoInfoDialog({
               shift, and the signal only appears once enough events overlap the
               El Niño periods in the record.
             </p>
+            <p className="mt-3 text-sm leading-relaxed opacity-75">
+              Shares only cancel out that drift if every source reports across
+              the whole record, so a source counts only once it has events in at
+              least 90% of the quarters the record spans. A source that
+              started later than the rest of the record, or has a gap in its
+              history, is left out — the panel names it — and only joins if
+              its history is backfilled.
+            </p>
           </>
         )}
 
